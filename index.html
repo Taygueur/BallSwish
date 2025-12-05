@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>BallSwish — prototype avancé</title>
+<style>
+  :root{
+    --bg1:#d5f0fb; --bg2:#b7e0f7; --panel:#ffffffaa;
+    --accent:#f07f2d; --rim:#d63a3a;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Arial}
+  body{
+    display:flex;align-items:center;justify-content:center;
+    background:linear-gradient(180deg,var(--bg1),#eaf8ff);
+  }
+  #wrap{
+    width:420px; max-width:96vw; aspect-ratio:9/16; border-radius:18px;
+    box-shadow:0 20px 50px rgba(0,0,0,0.18);
+    position:relative; overflow:hidden; background:linear-gradient(#9fd2ea,#7fbcd8);
+  }
+  canvas{width:100%;height:100%;display:block}
+  .ui{position:absolute;left:0;right:0;top:8px;display:flex;justify-content:space-between;padding:8px 12px;pointer-events:none}
+  .box{pointer-events:auto;background:var(--panel);padding:6px 10px;border-radius:10px;display:flex;gap:8px;align-items:center;font-weight:700;color:#0b2}
+  .big{font-size:20px;color:#083}
+  #controls{position:absolute;left:50%;transform:translateX(-50%);bottom:8px;display:flex;gap:8px;pointer-events:auto}
+  .btn{background:rgba(255,255,255,0.9);border:0;padding:6px 10px;border-radius:10px;font-weight:700;cursor:pointer}
+  #overlay{position:absolute;inset:0;pointer-events:none;display:flex;align-items:center;justify-content:center}
+  #msg{pointer-events:auto;background:rgba(10,30,60,0.9);color:#fff;padding:12px 16px;border-radius:12px;font-weight:700}
+  .small{font-size:12px;color:rgba(0,0,0,0.5)}
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="c"></canvas>
+    <div class="ui">
+      <div class="box">BallSwish <span class="small" style="margin-left:8px">Score</span> <div id="score" class="big" style="margin-left:6px">0</div></div>
+      <div class="box"><div class="small">Time</div><div id="time" class="big" style="margin-left:8px">1:30</div></div>
+    </div>
+
+    <div id="controls">
+      <button id="restart" class="btn">Restart</button>
+      <button id="mute" class="btn">Mute</button>
+    </div>
+
+    <div id="overlay"><div id="msg" style="display:none"></div></div>
+  </div>
+
+<script>
+/* ====== Prototype BallSwish amélioré ======
+   - Drag & Release mobile feel
+   - Predictive trajectory
+   - Rim collision + swish detection
+   - Particles and sounds (WebAudio)
+   - Timer 1:30
+   =========================================*/
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+const scoreEl = document.getElementById('score');
+const timeEl = document.getElementById('time');
+const msg = document.getElementById('msg');
+const overlay = document.getElementById('overlay');
+const restartBtn = document.getElementById('restart');
+const muteBtn = document.getElementById('mute');
+
+let DPR = Math.min(window.devicePixelRatio || 1, 2);
+let W, H, scale;
+
+// Game
+const state = {
+  score:0, combo:1, time:90, running:true,
+};
+
+// Court/hoop
+let hoop = { x:0,y:0,r:0, backX:0, backY:0, backW:0, backH:0 };
+
+// Ball
+let ball = {
+  x:0,y:0,r:20,
+  vx:0,vy:0,spin:0,
+  inAir:false,held:false
+};
+
+// Drag
+let drag = { active:false, sx:0, sy:0, cx:0, cy:0, power:0, maxPower:1200 };
+
+// particles
+let particles = [];
+
+/* Audio */
+let audioCtx = null;
+let muted = false;
+muteBtn.onclick = ()=> { muted = !muted; muteBtn.textContent = muted ? 'Unmute' : 'Mute'; }
+
+function playTone(type){
+  if(muted) return;
+  if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.connect(g); g.connect(audioCtx.destination);
+  if(type==='swish'){
+    o.type='sine'; o.frequency.setValueAtTime(880,t);
+    g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.08,t+0.01); g.gain.exponentialRampToValueAtTime(0.0001,t+0.45);
+  } else {
+    o.type='square'; o.frequency.setValueAtTime(220,t);
+    g.gain.setValueAtTime(0.12,t); g.gain.exponentialRampToValueAtTime(0.0001,t+0.35);
+  }
+  o.start(t); o.stop(t+0.6);
+}
+
+/* Resize */
+function resize(){
+  W = wrap.clientWidth; H = wrap.clientHeight;
+  canvas.width = Math.round(W*DPR); canvas.height = Math.round(H*DPR);
+  canvas.style.width = W+'px'; canvas.style.height = H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  scale = W / 420;
+  setupHoop();
+  resetBall();
+}
+window.addEventListener('resize', resize);
+
+/* Hoop */
+function setupHoop(){
+  hoop.r = 24 * scale;
+  hoop.x = W * 0.5;
+  hoop.y = H * 0.26;
+  hoop.backW = 80*scale; hoop.backH = 10*scale;
+  hoop.backX = hoop.x + hoop.r + 8*scale;
+  hoop.backY = hoop.y - hoop.backH/2 - 6*scale;
+}
+
+/* Reset ball to base */
+function resetBall(){
+  ball.r = 18 * scale;
+  ball.x = W*0.5; ball.y = H*0.82;
+  ball.vx = 0; ball.vy = 0; ball.inAir=false; ball.held=false;
+}
+
+/* Format time */
+function fmtTime(s){
+  s = Math.max(0, Math.floor(s));
+  const m = Math.floor(s/60); const ss = s%60;
+  return m+':'+(ss<10?'0'+ss:ss);
+}
+
+/* Input helpers */
+function getPointer(e){
+  const rect = canvas.getBoundingClientRect();
+  const clientX = e.clientX ?? (e.touches && e.touches[0].clientX);
+  const clientY = e.clientY ?? (e.touches && e.touches[0].clientY);
+  return { x: clientX - rect.left, y: clientY - rect.top };
+}
+
+canvas.addEventListener('mousedown', e=> startDrag(e));
+canvas.addEventListener('mousemove', e=> moveDrag(e));
+canvas.addEventListener('mouseup', e=> endDrag(e));
+canvas.addEventListener('touchstart', e=>{ e.preventDefault(); startDrag(e); }, {passive:false});
+canvas.addEventListener('touchmove', e=>{ e.preventDefault(); moveDrag(e); }, {passive:false});
+canvas.addEventListener('touchend', e=>{ e.preventDefault(); endDrag(e); }, {passive:false});
+
+function startDrag(e){
+  const p = getPointer(e);
+  if(Math.hypot(p.x-ball.x, p.y-ball.y) < ball.r*1.6 && !ball.inAir){
+    drag.active = true; drag.sx=p.x; drag.sy=p.y; drag.cx=p.x; drag.cy=p.y;
+    ball.held = true;
+  }
+}
+function moveDrag(e){
+  if(!drag.active) return;
+  const p = getPointer(e);
+  drag.cx = p.x; drag.cy = p.y;
+  const d = Math.hypot(drag.cx - ball.x, drag.cy - ball.y);
+  drag.power = Math.min(d*10*scale, drag.maxPower);
+}
+function endDrag(e){
+  if(!drag.active) return;
+  drag.active = false; ball.held = false;
+  // compute shot (opposite vector)
+  const dx = drag.cx - ball.x, dy = drag.cy - ball.y;
+  const angle = Math.atan2(dy, dx);
+  const p = drag.power;
+  // map power to velocity - tuned for mobile feel
+  ball.vx = -Math.cos(angle) * (p/110);
+  ball.vy = -Math.sin(angle) * (p/110);
+  // ensure minimum upward force
+  if(ball.vy > -240*scale) ball.vy = -Math.max(360*scale, Math.abs(ball.vy));
+  ball.inAir = true;
+  ball.spin = (Math.random()-0.5)*10;
+  lastShot = { fromAbove:false, scored:false };
+  playTone('shoot');
+}
+
+/* Predictive trajectory for aim assistance */
+function predictPath(px, py, vx, vy, steps=50, dt=1/60){
+  const pts = [];
+  let x=px,y=py,ax=0,ay=980*scale;
+  for(let i=0;i<steps;i++){
+    // air drag
+    vx *= 0.9995; vy *= 0.999;
+    vy += ay*dt;
+    x += vx*dt; y += vy*dt;
+    if(y > H) break;
+    pts.push({x,y});
+    // simple rim collision prediction omitted for speed
+  }
+  return pts;
+}
+
+/* Particles */
+function spawnParticles(x,y, n=18){
+  for(let i=0;i<n;i++){
+    particles.push({
+      x,y,
+      vx:(Math.random()-0.5)*160*scale,
+      vy:(Math.random()-0.8)*-200*scale,
+      life:0.6+Math.random()*0.5,
+      t:0,
+      size:2+Math.random()*3
+    });
+  }
+}
+
+/* Scoring detection
+   - We want to detect a "swish": ball passes below rim center, near X, and came from above.
+   - Use lastShot to avoid multi-trigger.
+*/
+let lastShot = null;
+function checkScore(){
+  if(!lastShot || lastShot.scored) return;
+  const dx = ball.x - hoop.x; const dy = ball.y - hoop.y;
+  const absDx = Math.abs(dx);
+  // if ball center passes slightly below rim center and inside opening
+  if(dy > 6*scale && absDx < (hoop.r*0.7) && ball.vy > 80*scale){
+    if(lastShot.fromAbove){
+      lastShot.scored = true;
+      // scoring
+      const pts = Math.round(1 * state.combo);
+      state.score += pts;
+      state.combo = Math.min(5, state.combo + 0.5);
+      scoreEl.textContent = state.score;
+      // particles + sound
+      spawnParticles(ball.x, ball.y - 6*scale, 28);
+      playTone('swish');
+      flashMessage('+ '+pts);
+    }
+  }
+  // update fromAbove
+  if(ball.y < hoop.y - hoop.r*0.6) lastShot.fromAbove = true;
+}
+
+/* Physics step */
+function step(dt){
+  const g = 980 * scale;
+  if(ball.inAir){
+    ball.vy += g*dt;
+    // air drag
+    ball.vx *= Math.pow(0.995, dt*60);
+    ball.vy *= Math.pow(0.998, dt*60);
+    ball.x += ball.vx*dt;
+    ball.y += ball.vy*dt;
+    // rim collision (circle)
+    const dx = ball.x - hoop.x; const dy = ball.y - hoop.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    const minDist = hoop.r + ball.r*0.92;
+    if(dist < minDist){
+      const nx = dx/dist, ny = dy/dist;
+      const vn = ball.vx*nx + ball.vy*ny;
+      ball.x += (minDist - dist) * nx;
+      ball.y += (minDist - dist) * ny;
+      ball.vx -= (1+0.65) * vn * nx;
+      ball.vy -= (1+0.65) * vn * ny;
+      // spin influence
+      ball.vx += -ny * ball.spin * 0.12;
+      ball.vy += nx * ball.spin * 0.12;
+      // audible thud
+      playTone('thud');
+    }
+    // backboard rectangle collision
+    if(ball.x + ball.r > hoop.backX && ball.x - ball.r < hoop.backX + hoop.backW &&
+       ball.y + ball.r > hoop.backY && ball.y - ball.r < hoop.backY + hoop.backH){
+         // reflect horizontally
+         if(ball.x < hoop.backX + hoop.backW/2) ball.x = hoop.backX - ball.r;
+         else ball.x = hoop.backX + hoop.backW + ball.r;
+         ball.vx *= -0.6; ball.vy *= 0.9; playTone('thud');
+    }
+    // walls/floor
+    if(ball.x < ball.r){ ball.x = ball.r; ball.vx *= -0.5; }
+    if(ball.x > W - ball.r){ ball.x = W - ball.r; ball.vx *= -0.5; }
+    if(ball.y > H - ball.r){
+      ball.y = H - ball.r;
+      ball.vy *= -0.55;
+      ball.vx *= 0.6;
+      if(Math.abs(ball.vy) < 80*scale){
+        ball.vy = 0; ball.vx = 0; ball.inAir = false;
+        setTimeout(()=>resetBall(), 450);
+      }
+      playTone('thud');
+    }
+    // score check
+    checkScore();
+  }
+
+  // particles update
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.vy += g*0.7*dt;
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    p.t += dt;
+    if(p.t > p.life) particles.splice(i,1);
+  }
+}
+
+/* Draw */
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // background gradient
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#bfe8f8'); g.addColorStop(1,'#9fd6ea');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  // lower ground/shadow panel
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  roundRect(ctx, 0, H*0.78, W, H*0.22, 18*scale);
+
+  // hoop/backboard
+  // backboard
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(hoop.backX, hoop.backY, hoop.backW, hoop.backH);
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 1*scale;
+  ctx.strokeRect(hoop.backX, hoop.backY, hoop.backW, hoop.backH);
+
+  // rim shadow
+  ctx.beginPath(); ctx.fillStyle = 'rgba(0,0,0,0.14)';
+  ctx.arc(hoop.x+4*scale, hoop.y+6*scale, hoop.r+4*scale, 0, Math.PI*2); ctx.fill();
+
+  // rim
+  ctx.beginPath(); ctx.strokeStyle = '#d63a3a'; ctx.lineWidth = 5*scale;
+  ctx.arc(hoop.x, hoop.y, hoop.r, 0, Math.PI*2); ctx.stroke();
+
+  // net stylized lines
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1*scale;
+  for(let i=0;i<10;i++){
+    const a = (i/10)*Math.PI*2;
+    const x1 = hoop.x + Math.cos(a)*hoop.r * 0.9;
+    const y1 = hoop.y + Math.sin(a)*hoop.r * 0.9;
+    ctx.beginPath(); ctx.moveTo(x1,y1);
+    ctx.lineTo(x1 + Math.cos(a)*6*scale, y1 + Math.sin(a)*6*scale + 8*scale); ctx.stroke();
+  }
+
+  // predicted trajectory if dragging
+  if(drag.active){
+    const dx = drag.cx - ball.x, dy = drag.cy - ball.y;
+    const ang = Math.atan2(dy, dx);
+    const p = Math.min(Math.hypot(dx,dy)*10*scale, drag.maxPower);
+    const vx = -Math.cos(ang) * p/110;
+    const vy = -Math.sin(ang) * p/110;
+    const pts = predictPath(ball.x, ball.y, vx, vy, 140);
+    ctx.beginPath();
+    for(let i=0;i<pts.length;i++){
+      const s = i/pts.length;
+      ctx.fillStyle = `rgba(255,255,255,${0.6*(1-s)})`;
+      ctx.beginPath(); ctx.arc(pts[i].x, pts[i].y, 3*scale*(1-s)+1, 0, Math.PI*2); ctx.fill();
+    }
+  }
+
+  // particles
+  for(const p of particles){
+    ctx.fillStyle = `rgba(252,200,90,${1 - p.t/p.life})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size*scale, 0, Math.PI*2); ctx.fill();
+  }
+
+  // ball (gradient + seams)
+  drawBall(ball.x, ball.y, ball.r);
+
+  // drag line
+  if(drag.active){
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth = 3*scale;
+    ctx.beginPath(); ctx.moveTo(ball.x, ball.y); ctx.lineTo(drag.cx, drag.cy); ctx.stroke();
+  }
+}
+
+function drawBall(x,y,r){
+  // radial gradient
+  const g = ctx.createRadialGradient(x - r*0.3, y - r*0.3, r*0.12, x, y, r);
+  g.addColorStop(0, '#ffd3b4'); g.addColorStop(0.5, '#f38c48'); g.addColorStop(1, '#b94a2a');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+
+  // seams
+  ctx.strokeStyle = 'rgba(30,20,10,0.95)'; ctx.lineWidth = Math.max(1, r*0.08);
+  ctx.beginPath();
+  ctx.ellipse(x,y,r*0.9,r*0.65, Math.atan2(ball.vy,ball.vx)*0.08, 0, Math.PI*2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(x,y,r*0.9,r*0.65, Math.PI/2 + Math.atan2(ball.vy,ball.vx)*0.08, 0, Math.PI*2);
+  ctx.stroke();
+
+  // highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.ellipse(x - r*0.3, y - r*0.33, r*0.2, r*0.12, 0, 0, Math.PI*2); ctx.fill();
+}
+
+/* Round rect helper */
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); ctx.fill();
+}
+
+/* Game loop */
+let lastTime = 0;
+function loop(ts){
+  if(!lastTime) lastTime = ts;
+  const dt = Math.min(0.033, (ts - lastTime)/1000); lastTime = ts;
+  // update timer
+  if(state.running){
+    if(state.time > 0) state.time -= dt;
+    if(state.time <= 0){ state.time = 0; state.running = false; showMsg('Time up! Score: '+state.score); }
+    timeEl.textContent = fmtTime(state.time);
+  }
+  step(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* Utilities */
+function showMsg(t, ms=1200){
+  msg.style.display='block'; msg.textContent = t; overlay.style.pointerEvents='auto';
+  setTimeout(()=>{ msg.style.display='none'; overlay.style.pointerEvents='none'; }, ms);
+}
+
+/* restart */
+restartBtn.onclick = ()=>{
+  state.score = 0; state.combo = 1; state.time = 90; state.running = true;
+  scoreEl.textContent = state.score; timeEl.textContent = fmtTime(state.time);
+  resetBall(); particles = []; showMsg('Restarted',700);
+};
+
+/* space to shoot */
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space' && !ball.inAir){
+    ball.vx = (Math.random()-0.5)*80*scale; ball.vy = -480*scale; ball.inAir=true; lastShot={fromAbove:false,scored:false};
+  }
+});
+
+/* Start */
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
